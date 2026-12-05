@@ -30,7 +30,7 @@ from aionetiface.utility.signing import ecdsa_sign_async
 from aionetiface.vendor.ecies import encrypt, decrypt
 from .packet import Packet
 from .keypair import Keypair
-from .defs import OP_GET, OP_PUT, OP_DEL, OP_USAGE, DO_BUMP, DONT_BUMP, THROW_BUMP
+from .defs import OP_GET, OP_PUT, OP_DEL, OP_USAGE, OP_ERROR, DO_BUMP, DONT_BUMP, THROW_BUMP
 
 DEST = ("ovh1.p2pd.net", 5300)
 PK = h_to_b("03f20b5dcfa5d319635a34f18cb47b339c34f515515a5be733cd7a7f8494e97136")
@@ -44,6 +44,9 @@ PK = h_to_b("03f20b5dcfa5d319635a34f18cb47b339c34f515515a5be733cd7a7f8494e97136"
 # THROW_BUMP semantics).
 DEFAULT_RETRIES = 3
 DEFAULT_RETRY_PAUSE = 0.5
+
+# Stale replies (other pkids) return_resp will skip before giving up.
+MAX_STALE_REPLIES = 8
 
 
 class PutRejected(Exception):
@@ -329,7 +332,7 @@ class Client:
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def return_resp(self, pipe):
+    async def return_resp(self, pipe, pkid=None):
         """Read, decrypt, and deserialise the server's response from the pipe.
 
         Raises ConnectionError on decrypt / unpack failure so the
@@ -340,29 +343,48 @@ class Client:
         peer; if proto_recv hands back a non-namebump frame, the tag
         check inside ecies sym_decrypt raises AssertionError. That's
         an "I/O quality" issue, not a logic bug.
+
+        pkid: the request's packet id. The server echoes it in every
+        reply, so a reply with another pkid is a stale answer to an
+        earlier request -- a late datagram landing on a recycled UDP
+        port. Those are skipped and the next datagram read, instead of
+        being taken as this request's answer (which made a just-deleted
+        name look present and a just-stored one look missing, since the
+        stale reply can carry the same op and name). OP_ERROR replies
+        are accepted whatever their pkid: older servers don't echo it.
         """
+        for _ in range(MAX_STALE_REPLIES + 1):
+            buf = await proto_recv(pipe)
 
-        buf = await proto_recv(pipe)
+            # proto_recv returns None on timeout / closed pipe. Without this
+            # guard the None falls into decrypt() and crashes on msg[0:33]
+            # with a TypeError that the with_retry/race layers don't classify
+            # as transient -- so a slow link looks like a hard programming
+            # error and never retries.
+            if buf is None:
+                raise ConnectionError(
+                    "namebump return_resp: recv returned None (timeout or closed pipe)"
+                )
+            try:
+                buf = decrypt(self.reply_sk, buf)
+                pkt = Packet.unpack(buf)
+            except (AssertionError, ValueError, KeyError) as exc:
+                raise ConnectionError(
+                    "namebump return_resp: malformed/foreign response: {0!r}".format(exc)
+                ) from exc
 
-        # proto_recv returns None on timeout / closed pipe. Without this guard
-        # the None falls into decrypt() and crashes on msg[0:33] with a
-        # TypeError that the with_retry/race layers don't classify as
-        # transient -- so a slow link looks like a hard programming error
-        # and never retries.
-        if buf is None:
-            raise ConnectionError(
-                "namebump return_resp: recv returned None (timeout or closed pipe)"
-            )
-        try:
-            buf = decrypt(self.reply_sk, buf)
-            pkt = Packet.unpack(buf)
-        except (AssertionError, ValueError, KeyError) as exc:
-            raise ConnectionError(
-                "namebump return_resp: malformed/foreign response: {0!r}".format(exc)
-            ) from exc
-        if not pkt.updated:
-            pkt.value = None
-        return pkt
+            if pkid is not None and pkt.pkid != pkid and pkt.op != OP_ERROR:
+                log(fstr(
+                    "namebump return_resp: skipped stale reply pkid={0} (want {1})",
+                    (pkt.pkid, pkid),
+                ))
+                continue
+
+            if not pkt.updated:
+                pkt.value = None
+            return pkt
+
+        raise ConnectionError("namebump return_resp: only stale replies received")
 
     async def send_pkt(
         self, pipe, pkt, kp, sign=True,
@@ -436,7 +458,7 @@ class Client:
                     vkc = kp.vkc if kp else self.reply_pk
                     pkt = Packet(OP_GET, name, vkc=vkc, updated=t)
                     await self.send_pkt(pipe, pkt, kp, sign=bool(kp), af=af)
-                    resp = await self.return_resp(pipe)
+                    resp = await self.return_resp(pipe, pkt.pkid)
                     # Validate the response matches the request.  return_resp
                     # only proves the packet decrypted under our reply key;
                     # it doesn't prove this server reply is the answer to
@@ -516,7 +538,7 @@ class Client:
 
                     await self.send_pkt(pipe, pkt, kp)
 
-                    ret = await self.return_resp(pipe)
+                    ret = await self.return_resp(pipe, pkt.pkid)
                     if throw_bump and not ret.value:
                         # Application-level signal -- not a network failure,
                         # so it propagates through with_retry without retrying.
@@ -530,6 +552,14 @@ class Client:
         async def race():
             return await self.race_request(attempt_for)
         ret = await self.with_retry(race)
+        # An OP_ERROR reply (bad signature, expired request, server-side
+        # failure...) carries text in its value field, so without this
+        # check it read as a stored put.
+        if ret is not None and ret.op == OP_ERROR:
+            raise PutRejected(
+                "namebump put refused: server returned an error "
+                "(name='{0}' dest={1})".format(name, self.dest)
+            )
         # Server clears the stored value (and updated=0) on ResourceLimit
         # so the client's return_resp converts pkt.value to None. Without
         # this guard, callers see a "successful" packet with value=None
@@ -558,7 +588,7 @@ class Client:
                     pipe = await self.get_dest_pipe(proto=proto)
                     pkt = Packet(OP_DEL, name, vkc=kp.vkc, updated=t, ttl=ttl)
                     await self.send_pkt(pipe, pkt, kp)
-                    return await self.return_resp(pipe)
+                    return await self.return_resp(pipe, pkt.pkid)
                 finally:
                     if pipe is not None:
                         await pipe.close()
@@ -589,7 +619,7 @@ class Client:
                         vkc=kp.vkc, updated=t, ttl=ttl,
                     )
                     await self.send_pkt(pipe, pkt, kp)
-                    return await self.return_resp(pipe)
+                    return await self.return_resp(pipe, pkt.pkid)
                 finally:
                     if pipe is not None:
                         await pipe.close()

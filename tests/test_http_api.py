@@ -180,3 +180,32 @@ class TestHttpRoundTrip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStaleReplies(unittest.TestCase):
+    """Client.return_resp must skip replies meant for an earlier request."""
+
+    def test_skips_other_pkids(self):
+        from unittest import mock
+        from aionetiface.vendor.ecies import encrypt
+        from namebump.client import Client
+        from namebump.client import PK
+
+        client = Client(("127.0.0.1", 5300), PK)
+        stale = Packet(OP_GET, b"n", b"", updated=0, pkid=111)          # old "not found"
+        good = Packet(OP_GET, b"n", b"value", updated=5.0, pkid=222)
+        frames = [encrypt(client.reply_pk, p.pack()) for p in (stale, good)]
+
+        async def fake_recv(pipe):
+            return frames.pop(0)
+
+        async def body():
+            with mock.patch("namebump.client.proto_recv", fake_recv):
+                return await client.return_resp(object(), 222)
+
+        loop = asyncio.new_event_loop()
+        try:
+            resp = loop.run_until_complete(body())
+        finally:
+            loop.close()
+        self.assertEqual((resp.pkid, resp.value), (222, b"value"))

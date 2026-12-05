@@ -861,6 +861,9 @@ class Server(Daemon):
 
             if pkt:
                 error_pkt.reply_pk = pkt.reply_pk
+                # Echo the request's id so the client can tell this
+                # error apart from a stale reply to an earlier request.
+                error_pkt.pkid = pkt.pkid
 
             try:
                 await proto_send(pipe, self.serv_resp(error_pkt))
