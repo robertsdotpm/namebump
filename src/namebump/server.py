@@ -902,8 +902,10 @@ async def start_server(bind_port):
 
     # Load server class with DB details.
     sys_clock = await SysClock(i).start()
+    # Database user: NB_DB_USER, falling back to root as before. A user
+    # limited to the namebump database is safer than root.
     serv = Server(
-        "root",
+        os.environ.get("NB_DB_USER", "root"),
         db_pass,
         db_name,
         h_to_b(reply_sk_hex),

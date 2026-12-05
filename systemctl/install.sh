@@ -9,7 +9,7 @@
 #     the unit file, which every local user can read;
 #   - restarts after a failure, 30 s apart, and never takes more than 2 GB.
 #
-# Env file keys: NB_DB_NAME, NB_DB_PW, NB_ENC_PK, NB_ENC_SK. Optional:
+# Env file keys: NB_DB_NAME, NB_DB_USER, NB_DB_PW, NB_ENC_PK, NB_ENC_SK. Optional:
 # NB_PYTHON (interpreter, default /usr/bin/python3) and NB_PYTHONPATH.
 set -e
 
@@ -29,7 +29,7 @@ sudo install -d -o namebump -g namebump -m 750 /home/namebump
 sudo install -d -o root -g root -m 755 "$ENV_DIR"
 if [ ! -f "$ENV_FILE" ]; then
     sudo install -o root -g root -m 600 /dev/null "$ENV_FILE"
-    printf '%s\n' "NB_DB_NAME=pnp" "NB_DB_PW=" "NB_ENC_PK=" "NB_ENC_SK=" \
+    printf '%s\n' "NB_DB_NAME=pnp" "NB_DB_USER=namebump" "NB_DB_PW=" "NB_ENC_PK=" "NB_ENC_SK=" \
         | sudo tee "$ENV_FILE" >/dev/null
     echo "Fill in $ENV_FILE (keys: scripts/gen_keys.py), then:"
     echo "  sudo systemctl enable --now namebump"
