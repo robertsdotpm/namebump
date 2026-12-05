@@ -948,6 +948,26 @@ if __name__ == "__main__":
     # On Windows KeyboardInterrupt propagates as an exception from run_forever().
 
     task = loop.create_task(start_server(NB_PORT))
+
+    # If startup fails (bad DB credentials, an unwritable home directory,
+    # a port already taken...), stop with a non-zero exit instead of
+    # idling forever on an empty event loop. Before, the exception sat
+    # unread in the task, the process stayed "active" and served nothing,
+    # so systemd's Restart=on-failure never kicked in.
+    exit_code = [0]
+
+    def on_started(t):
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            import traceback
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+            log(fstr("Server failed to start: {0}", (repr(exc),)))
+            exit_code[0] = 1
+            loop.stop()
+
+    task.add_done_callback(on_started)
     try:
         loop.run_forever()
     except KeyboardInterrupt:
@@ -969,3 +989,5 @@ if __name__ == "__main__":
                 loop.run_until_complete(loop.shutdown_default_executor())
         finally:
             loop.close()
+
+    sys.exit(exit_code[0])
