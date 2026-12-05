@@ -199,6 +199,51 @@ The server listens on TCP+UDP on both AFs by default (port 5300). Clients
 need the 33-byte compressed public key from step 2 to encrypt requests
 against your deployment.
 
+To run it under systemd, see `systemctl/install.sh`.
+
+## Web clients: JSON API
+
+Browsers can't open raw TCP/UDP sockets, so the server can also expose
+the same operations as JSON over HTTP. Set `NB_HTTP_PORT` (and optionally
+`NB_HTTP_HOST`, default `127.0.0.1`) and put it behind a TLS reverse
+proxy, e.g. Apache:
+
+```apache
+ProxyPass        /namebump/api/ http://127.0.0.1:5301/
+ProxyPassReverse /namebump/api/ http://127.0.0.1:5301/
+```
+
+| Request | Does |
+|---|---|
+| `GET /` | service info, server time, wire limits |
+| `GET /time` | `{"ok": true, "time": ...}` |
+| `GET /get?name=N` | look up a name: `found`, `value`, `value_hex`, `updated`, `owner` |
+| `POST /request` `{"packet": "<hex>"}` | a signed PUT / DEL packet: the native packet + signature, with `reply_pk` zeroed (TLS replaces ECIES) |
+
+The per-IP quota uses the last `X-Forwarded-For` entry when the request
+comes from loopback (the proxy); set `NB_HTTP_TRUST_PROXY=0` to turn that off.
+
+`js/namebump.js` is a dependency-free client for it (browser or Node 18+),
+and `namebump.http_client.HttpClient` is the Python equivalent:
+
+```js
+const nb = new Namebump.Client('https://www.warpgate.io/namebump/api');
+const key = Namebump.generateKey();          // {priv, pub} hex
+await nb.put('my-name', 'hello', key.priv);
+(await nb.get('my-name')).value;             // 'hello'
+await nb.delete('my-name', key.priv);
+```
+
+## Health check
+
+`python -m namebump.healthcheck --key-file KEY --out status.json [--http-url URL]`
+runs put → get → delete → get on each of ipv4/tcp, ipv4/udp, ipv6/tcp,
+ipv6/udp (one path at a time, so a dead one can't hide behind a working
+one) and through the JSON API, keeps a fixed "canary" name alive for
+independent read checks, and writes the results as JSON. Exit status is 0
+only when every path passed. `systemctl/install_health.sh` runs it on a
+systemd timer.
+
 ## FAQ
 
 ### Who can register names?

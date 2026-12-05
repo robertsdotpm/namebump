@@ -10,7 +10,9 @@
 #   - restarts after a failure, 30 s apart, and never takes more than 2 GB.
 #
 # Env file keys: NB_DB_NAME, NB_DB_USER, NB_DB_PW, NB_ENC_PK, NB_ENC_SK. Optional:
-# NB_PYTHON (interpreter, default /usr/bin/python3) and NB_PYTHONPATH.
+# NB_PYTHON (interpreter, default /usr/bin/python3) and NB_PYTHONPATH. Add
+# NB_HTTP_PORT=5301 to the env file to serve the JSON API for web clients
+# (see README); install_health.sh adds the end-to-end health check.
 set -e
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

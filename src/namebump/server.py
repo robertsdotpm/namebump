@@ -563,8 +563,8 @@ class Server(Daemon):
         self.v6_subnet_limit = v6_subnet_limit
         self.v6_iface_limit = v6_iface_limit
 
-    async def handle_get(self, pipe, cur, pkt):
-        """Look up a name in the database and send its current value back to the client."""
+    async def handle_get(self, cur, pkt):
+        """Look up a name in the database and return the reply packet."""
         row = await fetch_name(cur, pkt.name, DB_READ_LOCK)
         if row:
             resp = Packet(
@@ -587,12 +587,12 @@ class Server(Daemon):
                 reply_pk=pkt.reply_pk,
             )
 
-        await proto_send(pipe, self.serv_resp(resp))
+        return resp
 
     async def handle_put(
-        self, pipe, cur, db_con, pkt, client_tup
+        self, cur, db_con, pkt, client_ip, af
     ):
-        """Validate the packet signature and write or update a name record in the database."""
+        """Validate the packet signature, write or update the name; return the reply packet."""
         # Validate signature.  ECDSA verify (~2-10ms) runs on the
         # default thread pool executor so the event loop stays free
         # under concurrent load.
@@ -619,8 +619,8 @@ class Server(Daemon):
                 pkt.name,
                 pkt.value,
                 pkt.vkc,
-                pipe.route.af,
-                str(IPRange(client_tup[0], bitlen=0)),
+                af,
+                str(IPRange(client_ip, bitlen=0)),
                 self.sys_clock.time(),
                 pkt.updated,
             )
@@ -639,9 +639,9 @@ class Server(Daemon):
             pkt.value = b""
             pkt.updated = 0
 
-        await proto_send(pipe, self.serv_resp(pkt))
+        return pkt
 
-    async def handle_usage(self, pipe, cur, pkt, client_tup):
+    async def handle_usage(self, cur, pkt, client_ip, af):
         """Signed-owner query for the per-IP quota state.
 
         Reports how many names the requesting client_ip currently
@@ -656,8 +656,6 @@ class Server(Daemon):
         if not pkt.vkc or not pkt.sig or not await pkt.is_valid_sig_async():
             raise PermissionError("USAGE requires valid signature")
 
-        af = pipe.route.af
-
         names_used = 0
         # Only v4 ip lookup is supported in this first cut -- the v6
         # ip row keys on a 4-tuple (glob_main, glob_extra, lan_id,
@@ -667,7 +665,7 @@ class Server(Daemon):
         # no row exists yet (which is the common case).
         if int(af) == int(IP4):
             sql = "SELECT id FROM ipv4s WHERE v4_val=%s"
-            await cur.execute(sql, (int(IPRange(client_tup[0], bitlen=0)),))
+            await cur.execute(sql, (int(IPRange(client_ip, bitlen=0)),))
             row = await cur.fetchone()
             if row is not None:
                 ip_id = row[0]
@@ -689,17 +687,17 @@ class Server(Daemon):
             pkid=pkt.pkid,
             reply_pk=pkt.reply_pk,
         )
-        await proto_send(pipe, self.serv_resp(resp))
+        return resp
 
-    async def handle_del(self, pipe, cur, db_con, pkt):
-        """Verify the packet signature and remove the named record from the database."""
+    async def handle_del(self, cur, db_con, pkt):
+        """Verify the packet signature, remove the named record; return the reply packet."""
         if not pkt.sig:
             raise PermissionError("DEL requires signature")
 
         # If it doesn't exist -- nothing to delete.
         row = await fetch_name(cur, pkt.name, DB_READ_LOCK)
         if row is None:
-            return await proto_send(pipe, self.serv_resp(pkt))
+            return pkt
 
         # Ensure signature is correct.  Offload to executor for the
         # same event-loop reason as handle_put / handle_usage.
@@ -709,8 +707,117 @@ class Server(Daemon):
         # Complete delete operation.
         await verified_delete_name(db_con, cur, pkt.name)
 
-        # Return response to sender.
-        await proto_send(pipe, self.serv_resp(pkt))
+        # Echo the request back as the success reply.
+        return pkt
+
+    def validate_request(self, pkt):
+        """Reject signed requests whose timestamp / ttl are out of range.
+
+        Shared by the native (TCP / UDP) and HTTP front ends. GETs are
+        unsigned and skip the check.
+        """
+        # Validate timestamp + signed TTL of signed req.
+        # The owner-chosen ttl rides inside the signed payload, so an
+        # attacker can't extend the validity window by rewriting it on
+        # the wire. The server still caps it at MAX_REQUEST_TTL so a
+        # leaked packet can't be replayed for an unbounded time even
+        # if the legitimate signer set ttl very large.
+        if pkt.op == OP_GET:
+            return
+
+        now = self.sys_clock.time()
+        if pkt.updated > (now + CLOCK_SKEW_SLACK):
+            log(fstr(
+                "[serv] REJECT future updated={0} now={1} (slack={2})",
+                (pkt.updated, now, CLOCK_SKEW_SLACK),
+            ))
+            raise ValueError("Invalid future update time.")
+
+        if pkt.ttl <= 0 or pkt.ttl > MAX_REQUEST_TTL:
+            log(fstr(
+                "[serv] REJECT ttl out of range ttl={0} max={1}",
+                (pkt.ttl, MAX_REQUEST_TTL),
+            ))
+            raise ValueError("ttl out of allowed range.")
+
+        if (now - pkt.updated) > pkt.ttl:
+            log(fstr(
+                "[serv] REJECT expired age={0} ttl={1}",
+                (now - pkt.updated, pkt.ttl),
+            ))
+            raise ValueError("Signed request expired.")
+
+    async def process(self, pkt, client_ip, af):
+        """Validate a decoded request, run it against the DB and return the reply packet.
+
+        client_ip is the requester's address (str) and af its address
+        family; both feed the per-IP name quota. Transport-neutral: the
+        caller serialises / sends the reply (msg_cb over TCP / UDP,
+        http_api over HTTP).
+        """
+        log(fstr(
+            "[serv] pkt op={0} pkid={1} updated={2} ttl={3} name_len={4} val_len={5}",
+            (pkt.op, pkt.pkid, pkt.updated, pkt.ttl, pkt.name_len, pkt.value_len),
+        ))
+        self.validate_request(pkt)
+
+        # Step-by-step trace -- the request sometimes silently dies
+        # between the validation pass and the PUT handler with no
+        # exception logged. Logging every await lets us pin the
+        # exact line where execution stops.
+        log(fstr("[serv] pre-mysql-connect pkid={0}", (pkt.pkid,)))
+        try:
+            db_con = await aiomysql.connect(
+                user=self.db_user,
+                password=self.db_pass,
+                db=self.db_name,
+                connect_timeout=10,
+            )
+        except Exception as exc:
+            log(fstr("[serv] mysql-connect FAIL pkid={0}: {1}",
+                     (pkt.pkid, exc)))
+            raise
+
+        log(fstr("[serv] mysql-connected pkid={0}", (pkt.pkid,)))
+        try:
+            async with db_con as conn_ctx:
+                async with conn_ctx.cursor() as cur:
+                    log(fstr(
+                        "[serv] dispatch pkid={0} op={1}",
+                        (pkt.pkid, pkt.op),
+                    ))
+
+                    if pkt.op == OP_GET:
+                        log(fstr("[serv] GET name={0}", (pkt.name,)))
+                        return await self.handle_get(cur, pkt)
+
+                    if pkt.op == OP_PUT:
+                        log(fstr(
+                            "[serv] PUT name={0} from {1}",
+                            (pkt.name, client_ip),
+                        ))
+                        ret = await self.handle_put(cur, conn_ctx, pkt, client_ip, af)
+                        log(fstr("[serv] PUT done name={0}", (pkt.name,)))
+                        return ret
+
+                    if pkt.op == OP_DEL:
+                        log(fstr("[serv] DEL name={0}", (pkt.name,)))
+                        return await self.handle_del(cur, conn_ctx, pkt)
+
+                    if pkt.op == OP_USAGE:
+                        log(fstr(
+                            "[serv] USAGE from {0}", (client_ip,),
+                        ))
+                        return await self.handle_usage(cur, pkt, client_ip, af)
+
+                    log(fstr("[serv] dispatch fell-through pkid={0}", (pkt.pkid,)))
+                    raise ValueError("Unknown pkt.op")
+        finally:
+            log(fstr("[serv] post-handler pkid={0}", (pkt.pkid,)))
+            try:
+                db_con.close()
+            except Exception:
+                pass
 
     async def msg_cb(self, msg, client_tup, pipe):
         """Decrypt an incoming client message, dispatch it to the appropriate handler, and send a reply.
@@ -739,100 +846,8 @@ class Server(Daemon):
                 ))
                 raise
 
-            log(fstr(
-                "[serv] pkt op={0} pkid={1} updated={2} ttl={3} name_len={4} val_len={5}",
-                (pkt.op, pkt.pkid, pkt.updated, pkt.ttl, pkt.name_len, pkt.value_len),
-            ))
-
-            # Validate timestamp + signed TTL of signed req.
-            # The owner-chosen ttl rides inside the signed payload, so an
-            # attacker can't extend the validity window by rewriting it on
-            # the wire. The server still caps it at MAX_REQUEST_TTL so a
-            # leaked packet can't be replayed for an unbounded time even
-            # if the legitimate signer set ttl very large.
-            if pkt.op != OP_GET:
-                now = self.sys_clock.time()
-                if pkt.updated > (now + CLOCK_SKEW_SLACK):
-                    log(fstr(
-                        "[serv] REJECT future updated={0} now={1} (slack={2})",
-                        (pkt.updated, now, CLOCK_SKEW_SLACK),
-                    ))
-                    raise ValueError("Invalid future update time.")
-
-                if pkt.ttl <= 0 or pkt.ttl > MAX_REQUEST_TTL:
-                    log(fstr(
-                        "[serv] REJECT ttl out of range ttl={0} max={1}",
-                        (pkt.ttl, MAX_REQUEST_TTL),
-                    ))
-                    raise ValueError("ttl out of allowed range.")
-
-                if (now - pkt.updated) > pkt.ttl:
-                    log(fstr(
-                        "[serv] REJECT expired age={0} ttl={1}",
-                        (now - pkt.updated, pkt.ttl),
-                    ))
-                    raise ValueError("Signed request expired.")
-
-            # Step-by-step trace -- the request sometimes silently dies
-            # between the validation pass and the PUT handler with no
-            # exception logged. Logging every await lets us pin the
-            # exact line where execution stops.
-            log(fstr("[serv] pre-mysql-connect pkid={0}", (pkt.pkid,)))
-            try:
-                db_con = await aiomysql.connect(
-                    user=self.db_user,
-                    password=self.db_pass,
-                    db=self.db_name,
-                    connect_timeout=10,
-                )
-            except Exception as exc:
-                log(fstr("[serv] mysql-connect FAIL pkid={0}: {1}",
-                         (pkt.pkid, exc)))
-                raise
-            
-            log(fstr("[serv] mysql-connected pkid={0}", (pkt.pkid,)))
-            try:
-                async with db_con as conn_ctx:
-                    log(fstr("[serv] aenter-conn pkid={0}", (pkt.pkid,)))
-                    async with conn_ctx.cursor() as cur:
-                        log(fstr("[serv] aenter-cursor pkid={0}", (pkt.pkid,)))
-
-                        log(fstr(
-                            "[serv] dispatch pkid={0} op={1} type={2} OP_PUT={3}",
-                            (pkt.pkid, pkt.op, type(pkt.op).__name__, OP_PUT),
-                        ))
-
-                        if pkt.op == OP_GET:
-                            log(fstr("[serv] GET name={0}", (pkt.name,)))
-                            return await self.handle_get(pipe, cur, pkt)
-
-                        if pkt.op == OP_PUT:
-                            log(fstr(
-                                "[serv] PUT name={0} from {1}",
-                                (pkt.name, client_tup),
-                            ))
-                            ret = await self.handle_put(pipe, cur, conn_ctx, pkt, client_tup)
-                            log(fstr("[serv] PUT done name={0}", (pkt.name,)))
-                            return ret
-
-                        if pkt.op == OP_DEL:
-                            log(fstr("[serv] DEL name={0}", (pkt.name,)))
-                            return await self.handle_del(pipe, cur, conn_ctx, pkt)
-
-                        if pkt.op == OP_USAGE:
-                            log(fstr(
-                                "[serv] USAGE from {0}", (client_tup,),
-                            ))
-                            return await self.handle_usage(pipe, cur, pkt, client_tup)
-
-                        log(fstr("[serv] dispatch fell-through pkid={0}", (pkt.pkid,)))
-                        raise ValueError("Unknown pkt.op")
-            finally:
-                log(fstr("[serv] post-handler pkid={0}", (pkt.pkid,)))
-                try:
-                    db_con.close()
-                except Exception:
-                    pass
+            resp = await self.process(pkt, client_tup[0], pipe.route.af)
+            await proto_send(pipe, self.serv_resp(resp))
         except (OSError, ValueError, KeyError, PermissionError, BadSignatureError) as exc:
             log(fstr("[serv] HANDLED EXC for {0}: {1}", (client_tup, exc)))
             log_exception()
@@ -917,6 +932,19 @@ async def start_server(bind_port):
 
     for proto in [TCP, UDP]:
         await serv.listen_all(proto, bind_port, i)
+
+    # Optional JSON-over-HTTP front end for web clients (see http_api.py).
+    # Off unless NB_HTTP_PORT is set; binds to localhost by default so it
+    # is only reachable through a TLS reverse proxy.
+    serv.http_api = None
+    if os.environ.get("NB_HTTP_PORT"):
+        from .http_api import HttpApi
+        serv.http_api = await HttpApi(
+            serv,
+            host=os.environ.get("NB_HTTP_HOST", "127.0.0.1"),
+            port=int(os.environ["NB_HTTP_PORT"]),
+            trust_proxy=os.environ.get("NB_HTTP_TRUST_PROXY", "1") != "0",
+        ).start()
 
     return serv
 
